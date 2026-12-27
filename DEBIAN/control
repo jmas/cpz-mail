@@ -1,0 +1,14 @@
+Package: cpz-mail
+Version: 0.1.0
+Architecture: arm64
+Maintainer: Olex Maslakov <90701+jmas@users.noreply.github.com>
+Homepage: https://github.com/jmas/cpz-mail
+Depends: curl
+Section: APPLaunch
+Priority: optional
+Description: Mail for the CardputerZero
+ Reads and sends mail over IMAP and SMTP with curl. Has provider presets
+ for popular mailboxes, stores passwords in the keyring, renders text and
+ HTML mail, copies messages and links, saves attachments, composes and
+ replies, checks new mail in the background and lists older messages a page
+ at a time.

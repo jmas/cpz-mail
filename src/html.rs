@@ -1,0 +1,944 @@
+//! Turns an HTML email body into a small Markdown document.
+//!
+//! It keeps the page's main content, drops navigation, scripts, styles and
+//! forms, and maps the tags Markdown can show to their Markdown form. Tags
+//! with no Markdown meaning are unwrapped, so their text stays.
+
+use crate::url::resolve_url;
+use crate::videos::{encode_video_ref, is_direct_video, player_link};
+
+const MAX_NODES: usize = 60_000;
+const MAX_DEPTH: usize = 128;
+
+#[derive(Clone, Debug)]
+struct Node {
+    tag: String,
+    text: Option<String>,
+    href: Option<String>,
+    src: Option<String>,
+    alt: Option<String>,
+    title: Option<String>,
+    aria_label: Option<String>,
+    hidden: bool,
+    children: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Attrs {
+    href: Option<String>,
+    src: Option<String>,
+    alt: Option<String>,
+    title: Option<String>,
+    aria_label: Option<String>,
+    hidden: bool,
+}
+
+struct Dom {
+    nodes: Vec<Node>,
+}
+
+impl Dom {
+    fn new() -> Dom {
+        Dom {
+            nodes: vec![Node {
+                tag: String::new(),
+                text: None,
+                href: None,
+                src: None,
+                alt: None,
+                title: None,
+                aria_label: None,
+                hidden: false,
+                children: Vec::new(),
+            }],
+        }
+    }
+
+    fn element(tag: &str, attrs: Attrs) -> Node {
+        Node {
+            tag: tag.to_string(),
+            text: None,
+            href: attrs.href,
+            src: attrs.src,
+            alt: attrs.alt,
+            title: attrs.title,
+            aria_label: attrs.aria_label,
+            hidden: attrs.hidden,
+            children: Vec::new(),
+        }
+    }
+
+    fn text(&self, id: usize, out: &mut String, depth: usize) {
+        if depth > MAX_DEPTH || self.nodes.len() <= id {
+            return;
+        }
+        let n = &self.nodes[id];
+        if n.hidden {
+            return;
+        }
+        if let Some(t) = &n.text {
+            out.push_str(t);
+            return;
+        }
+        if n.tag == "br" {
+            out.push('\n');
+            return;
+        }
+        for &c in &n.children {
+            self.text(c, out, depth + 1);
+        }
+    }
+
+    fn text_of(&self, id: usize) -> String {
+        let mut s = String::new();
+        self.text(id, &mut s, 0);
+        s
+    }
+
+    fn text_len(&self, id: usize, depth: usize) -> usize {
+        if depth > MAX_DEPTH || self.nodes.len() <= id {
+            return 0;
+        }
+        let n = &self.nodes[id];
+        if n.hidden {
+            return 0;
+        }
+        if let Some(t) = &n.text {
+            return t.chars().count();
+        }
+        let mut total = 0usize;
+        for &c in &n.children {
+            total = total.saturating_add(self.text_len(c, depth + 1));
+            if total > 200_000 {
+                break;
+            }
+        }
+        total
+    }
+
+    fn find_tag(&self, tag: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.tag == tag && !n.hidden)
+    }
+
+    fn main_root(&self) -> usize {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, n) in self.nodes.iter().enumerate() {
+            if (n.tag == "article" || n.tag == "main") && !n.hidden {
+                let len = self.text_len(i, 0);
+                if len > 60 && best.is_none_or(|(_, b)| len > b) {
+                    best = Some((i, len));
+                }
+            }
+        }
+        if let Some((i, _)) = best {
+            return i;
+        }
+        self.find_tag("body")
+            .or_else(|| self.find_tag("html"))
+            .unwrap_or(0)
+    }
+
+    fn title(&self) -> String {
+        if let Some(i) = self
+            .nodes
+            .iter()
+            .position(|n| n.tag == "title" && !n.hidden)
+        {
+            let t = collapse(&self.text_of(i));
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        if let Some(i) = self.nodes.iter().position(|n| n.tag == "h1" && !n.hidden) {
+            let t = collapse(&self.text_of(i));
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        String::new()
+    }
+}
+
+/// Converts an HTML page. `base` resolves relative links.
+pub fn html_to_markdown(html: &str, base: Option<&str>) -> (String, String) {
+    let (title, mut md) = html_to_text_markdown(html, base);
+    if !title.is_empty() {
+        let first_heading = md.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("# ")
+                .or_else(|| l.trim().strip_prefix("## "))
+        });
+        let duplicate = first_heading.is_some_and(|h| {
+            h.trim()
+                .trim_end_matches('#')
+                .trim()
+                .eq_ignore_ascii_case(title.trim())
+        });
+        if !duplicate {
+            md = format!("# {}\n\n{md}", escape_inline(&title));
+        }
+    }
+    (title, md)
+}
+
+/// Converts an HTML mail body: the document's title stays out because the
+/// reader already shows the subject.
+pub fn html_mail_markdown(html: &str, base: Option<&str>) -> (String, String) {
+    html_to_text_markdown(html, base)
+}
+
+fn html_to_text_markdown(html: &str, base: Option<&str>) -> (String, String) {
+    let dom = parse_html(html);
+    let root = dom.main_root();
+    let title = dom.title();
+    let mut r = Render {
+        dom: &dom,
+        base,
+        out: String::new(),
+    };
+    for &c in &dom.nodes[root].children {
+        r.node(c);
+    }
+    let mut md = r.out.trim().to_string();
+    md = tidy(&md);
+    (title, md)
+}
+
+fn resolve_src(base: Option<&str>, raw: &str) -> Option<String> {
+    let src = raw.trim();
+    if src.is_empty()
+        || src.starts_with("data:")
+        || src.starts_with("blob:")
+        || src.starts_with("javascript:")
+    {
+        return None;
+    }
+    match base {
+        Some(b) => resolve_url(b, src),
+        None => {
+            (src.starts_with("http://") || src.starts_with("https://")).then(|| src.to_string())
+        }
+    }
+}
+
+fn clean_media_label(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '[' | ']' | '\\' => out.push(' '),
+            c if c.is_whitespace() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn markdown_video(out: &mut String, url: &str, title: &str) {
+    let label = clean_media_label(title);
+    out.push('[');
+    if label.is_empty() {
+        out.push_str("Video");
+    } else {
+        out.push_str(&label);
+    }
+    out.push_str("](");
+    out.push_str(&encode_video_ref(url));
+    out.push(')');
+}
+
+/// Collapses runs of blank lines and trailing spaces, keeping code fences.
+fn tidy(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut blank = 0u8;
+    let mut fence = false;
+    for line in md.lines() {
+        let t = line.trim_end();
+        if t.trim_start().starts_with("```") {
+            fence = !fence;
+        }
+        if !fence && t.trim().is_empty() {
+            if blank < 2 {
+                out.push('\n');
+                blank += 1;
+            }
+            continue;
+        }
+        blank = 0;
+        out.push_str(t);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+struct Render<'a> {
+    dom: &'a Dom,
+    base: Option<&'a str>,
+    out: String,
+}
+
+impl Render<'_> {
+    fn block(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        while self.out.ends_with(' ') || self.out.ends_with('\t') {
+            self.out.pop();
+        }
+        if !self.out.ends_with('\n') {
+            self.out.push_str("\n\n");
+        } else if !self.out.ends_with("\n\n") {
+            self.out.push('\n');
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let leading = text.chars().next().is_some_and(char::is_whitespace);
+        let trailing = text.chars().last().is_some_and(char::is_whitespace);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            if leading && !self.out.is_empty() && !self.out.ends_with(char::is_whitespace) {
+                self.out.push(' ');
+            }
+            return;
+        }
+        if leading && !self.out.is_empty() && !self.out.ends_with(char::is_whitespace) {
+            self.out.push(' ');
+        }
+        self.out.push_str(&words.join(" "));
+        if trailing && !self.out.ends_with(char::is_whitespace) {
+            self.out.push(' ');
+        }
+    }
+
+    fn inline_children(&mut self, id: usize) {
+        for &c in &self.dom.nodes[id].children.clone() {
+            self.node(c);
+        }
+    }
+
+    fn node(&mut self, id: usize) {
+        if id >= self.dom.nodes.len() {
+            return;
+        }
+        let n = &self.dom.nodes[id];
+        if n.hidden {
+            return;
+        }
+        if let Some(text) = &n.text {
+            let text = text.clone();
+            self.push_text(&text);
+            return;
+        }
+        match n.tag.as_str() {
+            "script" | "style" | "noscript" | "template" | "svg" | "canvas" | "form" | "input"
+            | "button" | "select" | "option" | "textarea" | "nav" | "footer" | "aside"
+            | "audio" | "source" | "track" | "map" | "object" | "embed" => {}
+            "video" => {
+                let src = n
+                    .src
+                    .as_deref()
+                    .and_then(|s| resolve_src(self.base, s))
+                    .or_else(|| {
+                        self.dom.nodes[id].children.iter().find_map(|&c| {
+                            let cn = &self.dom.nodes[c];
+                            (cn.tag == "source")
+                                .then_some(cn.src.as_deref())
+                                .flatten()
+                                .and_then(|s| resolve_src(self.base, s))
+                        })
+                    });
+                let title = n.title.as_deref().or(n.aria_label.as_deref()).unwrap_or("");
+                self.block();
+                match src {
+                    Some(url) => markdown_video(&mut self.out, &url, title),
+                    None => self.out.push_str("[Video]"),
+                }
+                self.out.push('\n');
+                self.block();
+            }
+            "iframe" => {
+                let src = n.src.as_deref().and_then(|s| resolve_src(self.base, s));
+                let title = n.title.as_deref().or(n.aria_label.as_deref()).unwrap_or("");
+                if let Some(src) = src {
+                    if let Some((watch, _)) = player_link(&src) {
+                        markdown_video(&mut self.out, &watch, title);
+                    } else if is_direct_video(&src) {
+                        markdown_video(&mut self.out, &src, title);
+                    }
+                }
+            }
+            "img" => {
+                let src = n.src.as_deref().and_then(|s| resolve_src(self.base, s));
+                let alt = clean_media_label(n.alt.as_deref().unwrap_or(""));
+                match src {
+                    Some(url) => {
+                        self.out.push_str("![");
+                        self.out.push_str(&alt);
+                        self.out.push_str("](");
+                        self.out.push_str(&url);
+                        self.out.push(')');
+                    }
+                    None if !alt.is_empty() => {
+                        self.out.push_str("[Image: ");
+                        self.out.push_str(&alt);
+                        self.out.push(']');
+                    }
+                    None => {}
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = n.tag[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
+                self.block();
+                self.out.push_str(&"#".repeat(level));
+                self.out.push(' ');
+                self.inline_children(id);
+                self.out.push('\n');
+                self.block();
+            }
+            "p" => {
+                self.block();
+                self.inline_children(id);
+                self.block();
+            }
+            "br" => self.out.push('\n'),
+            "hr" => {
+                self.block();
+                self.out.push_str("---\n");
+                self.block();
+            }
+            "pre" => {
+                let text = self.dom.text_of(id);
+                self.block();
+                self.out.push_str("```\n");
+                self.out.push_str(text.trim_matches('\n'));
+                self.out.push_str("\n```\n");
+                self.block();
+            }
+            "code" => {
+                let text = self.dom.text_of(id).replace('`', "'");
+                self.out.push('`');
+                self.out.push_str(&text);
+                self.out.push('`');
+            }
+            "strong" | "b" => {
+                self.out.push_str("**");
+                self.inline_children(id);
+                self.out.push_str("**");
+            }
+            "em" | "i" => {
+                self.out.push('*');
+                self.inline_children(id);
+                self.out.push('*');
+            }
+            "a" => {
+                let href = n.href.clone();
+                let url = href.as_deref().and_then(|h| match self.base {
+                    Some(b) => resolve_url(b, h),
+                    None => {
+                        let h = h.trim();
+                        if h.starts_with("http://") || h.starts_with("https://") {
+                            Some(h.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                });
+                match url {
+                    Some(url) => {
+                        self.out.push('[');
+                        self.inline_children(id);
+                        if self.out.ends_with(' ') {
+                            self.out.pop();
+                        }
+                        self.out.push_str("](");
+                        self.out.push_str(&url);
+                        self.out.push(')');
+                    }
+                    None => self.inline_children(id),
+                }
+            }
+            "blockquote" => {
+                let mut sub = Render {
+                    dom: self.dom,
+                    base: self.base,
+                    out: String::new(),
+                };
+                sub.inline_children(id);
+                let inner = sub.out.trim().to_string();
+                if !inner.is_empty() {
+                    self.block();
+                    for line in inner.lines() {
+                        self.out.push_str("> ");
+                        self.out.push_str(line.trim_end());
+                        self.out.push('\n');
+                    }
+                    self.block();
+                }
+            }
+            "ul" | "ol" => {
+                self.block();
+                let ordered = n.tag == "ol";
+                self.list(id, ordered, 0);
+                self.block();
+            }
+            "li" => {
+                self.block();
+                self.out.push_str("- ");
+                self.inline_children(id);
+                self.out.push('\n');
+                self.block();
+            }
+            "table" => self.table(id),
+            "div" | "section" | "article" | "main" | "header" | "figure" | "figcaption"
+            | "details" | "summary" | "dl" | "dt" | "dd" | "address" | "fieldset" | "center" => {
+                self.block();
+                self.inline_children(id);
+                self.block();
+            }
+            _ => self.inline_children(id),
+        }
+    }
+
+    fn list(&mut self, id: usize, ordered: bool, depth: usize) {
+        let children = self.dom.nodes[id].children.clone();
+        let mut number = 0usize;
+        for c in children {
+            let n = &self.dom.nodes[c];
+            if n.hidden {
+                continue;
+            }
+            if n.tag == "li" {
+                number += 1;
+                if !self.out.is_empty() && !self.out.ends_with('\n') {
+                    self.out.push('\n');
+                }
+                for _ in 0..depth.min(8) {
+                    self.out.push_str("  ");
+                }
+                if ordered {
+                    self.out.push_str(&format!("{number}. "));
+                } else {
+                    self.out.push_str("- ");
+                }
+                let li_children = n.children.clone();
+                let mut nested = Vec::new();
+                for lc in li_children {
+                    let lt = self.dom.nodes[lc].tag.clone();
+                    if lt == "ul" || lt == "ol" {
+                        nested.push((lc, lt == "ol"));
+                    } else {
+                        self.node(lc);
+                    }
+                }
+                while self.out.ends_with(' ') {
+                    self.out.pop();
+                }
+                if !self.out.ends_with('\n') {
+                    self.out.push('\n');
+                }
+                for (nid, ord) in nested {
+                    self.list(nid, ord, depth + 1);
+                }
+            } else if n.tag == "ul" || n.tag == "ol" {
+                let ord = n.tag == "ol";
+                self.list(c, ord, depth);
+            } else {
+                self.node(c);
+            }
+        }
+    }
+
+    fn table(&mut self, id: usize) {
+        let rows = self.dom.nodes[id].children.clone();
+        self.block();
+        for c in rows {
+            if self.dom.nodes[c].tag != "tr" {
+                continue;
+            }
+            let cells = self.dom.nodes[c].children.clone();
+            let mut row = Vec::new();
+            for cell in cells {
+                let tag = self.dom.nodes[cell].tag.as_str();
+                if tag != "td" && tag != "th" {
+                    continue;
+                }
+                let mut sub = Render {
+                    dom: self.dom,
+                    base: self.base,
+                    out: String::new(),
+                };
+                sub.inline_children(cell);
+                let text = sub.out.trim().to_string();
+                if !text.is_empty() {
+                    row.push(text);
+                }
+            }
+            if !row.is_empty() {
+                self.out.push_str("- ");
+                self.out.push_str(&row.join(" · "));
+                self.out.push('\n');
+            }
+        }
+        self.block();
+    }
+}
+
+fn parse_html(input: &str) -> Dom {
+    let mut dom = Dom::new();
+    let mut stack: Vec<usize> = vec![0];
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(lt_rel) = input[i..].find('<') else {
+            let text = decode_entities(&input[i..]);
+            add_text(&mut dom, &stack, &text);
+            break;
+        };
+        let lt = i + lt_rel;
+        if lt > i {
+            let text = decode_entities(&input[i..lt]);
+            add_text(&mut dom, &stack, &text);
+        }
+        if input[lt..].starts_with("<!--") {
+            i = input[lt + 4..]
+                .find("-->")
+                .map(|p| lt + 4 + p + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if input[lt..].starts_with("<![CDATA[") {
+            let end = input[lt + 9..]
+                .find("]]>")
+                .map(|p| lt + 9 + p)
+                .unwrap_or(bytes.len());
+            add_text(&mut dom, &stack, &input[lt + 9..end]);
+            i = (end + 3).min(bytes.len());
+            continue;
+        }
+        if input[lt..].starts_with("<!") || input[lt..].starts_with("<?") {
+            i = input[lt..]
+                .find('>')
+                .map(|p| lt + p + 1)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if input[lt..].starts_with("</") {
+            let Some(end_rel) = input[lt + 2..].find('>') else {
+                break;
+            };
+            let end = lt + 2 + end_rel;
+            let name = input[lt + 2..end]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(pos) = stack.iter().rposition(|&id| dom.nodes[id].tag == name)
+                && pos > 0
+            {
+                stack.truncate(pos);
+            }
+            i = end + 1;
+            continue;
+        }
+        let Some(end) = tag_end(input, lt + 1) else {
+            break;
+        };
+        let inside = &input[lt + 1..end];
+        let trimmed = inside.trim();
+        let self_closing = trimmed.ends_with('/');
+        let body = trimmed.strip_suffix('/').unwrap_or(trimmed).trim_start();
+        let mut cut = body.len();
+        for (k, ch) in body.char_indices() {
+            if ch.is_whitespace() {
+                cut = k;
+                break;
+            }
+        }
+        let tag = body[..cut].to_ascii_lowercase();
+        let attrs = &body[cut..];
+        i = end + 1;
+        if tag.is_empty()
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+        {
+            continue;
+        }
+        if tag == "script" || tag == "style" {
+            let close = format!("</{tag}");
+            if let Some(p) = find_ci(input, &close, i) {
+                i = input[p..]
+                    .find('>')
+                    .map(|q| p + q + 1)
+                    .unwrap_or(bytes.len());
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        let mut parsed = attrs_of(attrs);
+        parsed.hidden =
+            parsed.hidden || stack.len() > 1 && dom.nodes[*stack.last().unwrap_or(&0)].hidden;
+        if dom.nodes.len() >= MAX_NODES {
+            continue;
+        }
+        let id = dom.nodes.len();
+        dom.nodes.push(Dom::element(&tag, parsed));
+        let parent = *stack.last().unwrap_or(&0);
+        dom.nodes[parent].children.push(id);
+        let void = matches!(
+            tag.as_str(),
+            "area"
+                | "base"
+                | "br"
+                | "col"
+                | "embed"
+                | "hr"
+                | "img"
+                | "input"
+                | "link"
+                | "meta"
+                | "param"
+                | "source"
+                | "track"
+                | "wbr"
+        );
+        if !self_closing && !void && stack.len() < MAX_DEPTH {
+            stack.push(id);
+        }
+    }
+    dom
+}
+
+fn tag_end(input: &str, from: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut quote = 0u8;
+    let mut i = from;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ci(hay: &str, needle: &str, from: usize) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || from >= h.len() || h.len() - from < n.len() {
+        return None;
+    }
+    for i in from..=h.len() - n.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Reads the attributes the converter keeps.
+fn attrs_of(attrs: &str) -> Attrs {
+    let b = attrs.as_bytes();
+    let mut i = 0usize;
+    let mut out = Attrs::default();
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' {
+            i += 1;
+        }
+        let name = attrs[start..i].to_ascii_lowercase();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                let vs = i;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                value = attrs[vs..i].to_string();
+                if i < b.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = attrs[vs..i].to_string();
+            }
+        }
+        if name == "hidden" || (name == "aria-hidden" && value.eq_ignore_ascii_case("true")) {
+            out.hidden = true;
+        }
+        let decoded = decode_entities(&value);
+        match name.as_str() {
+            "href" if out.href.is_none() => out.href = Some(decoded),
+            "src" if out.src.is_none() => out.src = Some(decoded),
+            "alt" if out.alt.is_none() => out.alt = Some(decoded),
+            "title" if out.title.is_none() => out.title = Some(decoded),
+            "aria-label" if out.aria_label.is_none() => out.aria_label = Some(decoded),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn add_text(dom: &mut Dom, stack: &[usize], text: &str) {
+    if text.is_empty() || dom.nodes.len() >= MAX_NODES {
+        return;
+    }
+    let parent = *stack.last().unwrap_or(&0);
+    let id = dom.nodes.len();
+    dom.nodes.push(Node {
+        tag: String::new(),
+        text: Some(text.to_string()),
+        href: None,
+        src: None,
+        alt: None,
+        title: None,
+        aria_label: None,
+        hidden: false,
+        children: Vec::new(),
+    });
+    dom.nodes[parent].children.push(id);
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find('&') {
+        out.push_str(&rest[..p]);
+        let after = &rest[p + 1..];
+        let Some(end) = after.find(';').filter(|&e| e <= 12) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let ent = &after[..end];
+        let decoded = match ent {
+            "amp" => Some("&".to_string()),
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            "nbsp" | "ensp" | "emsp" | "thinsp" => Some(" ".to_string()),
+            "mdash" | "ndash" | "minus" => Some("-".to_string()),
+            "hellip" => Some("...".to_string()),
+            "lsquo" | "rsquo" | "sbquo" => Some("'".to_string()),
+            "ldquo" | "rdquo" | "bdquo" => Some("\"".to_string()),
+            "laquo" => Some("«".to_string()),
+            "raquo" => Some("»".to_string()),
+            "copy" => Some("©".to_string()),
+            "reg" => Some("®".to_string()),
+            "trade" => Some("™".to_string()),
+            "bull" | "middot" => Some("·".to_string()),
+            "times" => Some("×".to_string()),
+            "divide" => Some("÷".to_string()),
+            "deg" => Some("°".to_string()),
+            "euro" => Some("€".to_string()),
+            s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+            s if s.starts_with('#') => s[1..]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+            _ => None,
+        };
+        if let Some(d) = decoded {
+            out.push_str(&d);
+        } else {
+            out.push('&');
+            out.push_str(ent);
+            out.push(';');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn escape_inline(s: &str) -> String {
+    s.replace(['[', ']'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_article_content_and_drops_the_chrome() {
+        let page = r#"<!doctype html><html><head><title>News &amp; Views</title>
+            <style>p { color: red }</style><script>alert("x")</script></head>
+            <body><nav>Home About Sign in</nav>
+            <main><article><h1>First story</h1>
+            <p>Hello <strong>world</strong> and <a href="/more/info.html">more</a>.</p>
+            <ul><li>One</li><li>Two</li></ul>
+            <pre><code>let x = 1;</code></pre>
+            <table><tr><th>Name</th><th>Year</th></tr><tr><td>Rust</td><td>2015</td></tr></table>
+            </article></main><footer>Copyright</footer>
+            <form><input value="x"><button>Send</button></form></body></html>"#;
+        let (title, md) = html_to_markdown(page, Some("https://example.com/news/item.html"));
+        assert_eq!(title, "News & Views");
+        assert!(md.contains("# First story"), "{md}");
+        assert!(md.contains("Hello **world** and [more](https://example.com/more/info.html)."));
+        assert!(md.contains("- One\n- Two"), "{md}");
+        assert!(md.contains("```\nlet x = 1;\n```"));
+        assert!(md.contains("- Name · Year"), "{md}");
+        assert!(!md.contains("Sign in"));
+        assert!(!md.contains("alert"));
+        assert!(!md.contains("Copyright"));
+        assert!(!md.contains("Send"));
+    }
+
+    #[test]
+    fn a_page_without_article_uses_body_and_drops_hidden_text() {
+        let page = "<html><head><title>Doc</title></head><body>\
+            <h2>Top</h2><p>Visible</p><p hidden>Secret</p></body></html>";
+        let (title, md) = html_to_markdown(page, Some("https://example.com/"));
+        assert_eq!(title, "Doc");
+        assert!(md.contains("# Doc"));
+        assert!(md.contains("## Top"));
+        assert!(md.contains("Visible"));
+        assert!(!md.contains("Secret"));
+    }
+
+    #[test]
+    fn entities_are_decoded() {
+        assert_eq!(
+            decode_entities("a &lt;b&gt; &#x41; &#66; &nbsp;ok"),
+            "a <b> A B  ok"
+        );
+    }
+}

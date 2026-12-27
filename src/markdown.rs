@@ -1,0 +1,839 @@
+//! A small Markdown parser: headings, paragraphs, lists, quotes, code,
+//! rules, emphasis, inline code and links. Enough for the pages the reader
+//! shows and for local Markdown files.
+
+use crate::url::resolve_url;
+use crate::videos::decode_video_ref;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub text: String,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub kind: MediaKind,
+    pub url: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub link: Option<usize>,
+    pub media: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inline {
+    pub text: String,
+    pub style: Style,
+}
+
+#[derive(Clone, Debug)]
+pub enum Block {
+    Heading {
+        level: u8,
+        spans: Vec<Inline>,
+    },
+    Paragraph(Vec<Inline>),
+    ListItem {
+        marker: String,
+        depth: u8,
+        spans: Vec<Inline>,
+    },
+    Quote(Vec<Inline>),
+    Code(String),
+    /// Lines of styled text kept one per line, for a mail's text part.
+    Spans(Vec<Vec<Inline>>),
+    /// Small muted lines, for a message's header.
+    Small(Vec<String>),
+    Rule,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Doc {
+    pub title: Option<String>,
+    pub blocks: Vec<Block>,
+    pub links: Vec<Link>,
+    pub media: Vec<Media>,
+}
+
+impl Doc {
+    /// Plain text of all blocks, for checking whether anything was read.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.iter().all(|b| match b {
+            Block::Rule => true,
+            Block::Code(s) => s.trim().is_empty(),
+            Block::Heading { spans, .. }
+            | Block::Paragraph(spans)
+            | Block::ListItem { spans, .. }
+            | Block::Quote(spans) => spans.iter().all(|s| s.text.trim().is_empty()),
+            Block::Spans(lines) => lines
+                .iter()
+                .all(|spans| spans.iter().all(|s| s.text.trim().is_empty())),
+            Block::Small(lines) => lines.iter().all(|l| l.trim().is_empty()),
+        })
+    }
+}
+
+/// Builds a document from a message's plain text body, preserving its line
+/// breaks without treating Markdown characters as formatting. Bare http and
+/// https URLs in the text become links.
+pub fn plain_doc(text: &str) -> Doc {
+    let raw: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let mut doc = Doc::default();
+    if raw.iter().all(|l| l.trim().is_empty()) {
+        return doc;
+    }
+    let mut lines = Vec::with_capacity(raw.len());
+    for line in raw {
+        lines.push(linkify_line(line, &mut doc.links));
+    }
+    doc.blocks.push(Block::Spans(lines));
+    doc
+}
+
+fn bare_url_at(src: &str, i: usize) -> Option<(usize, String)> {
+    let rest = &src[i..];
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return None;
+    }
+    if i > 0 {
+        let prev = src[..i].chars().next_back()?;
+        if prev.is_alphanumeric() || matches!(prev, '_' | '-' | '.') {
+            return None;
+        }
+    }
+    let mut end = i;
+    for (off, ch) in rest.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+            break;
+        }
+        end = i + off + ch.len_utf8();
+    }
+    loop {
+        if end <= i {
+            return None;
+        }
+        let slice = &src[i..end];
+        let last = slice.chars().next_back()?;
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+            end -= last.len_utf8();
+        } else if (last == ')' && slice.matches('(').count() < slice.matches(')').count())
+            || (last == ']' && slice.matches('[').count() < slice.matches(']').count())
+        {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end <= i + "http://".len() {
+        return None;
+    }
+    let url = src[i..end].to_string();
+    Some((end, url))
+}
+
+fn link_id(links: &mut Vec<Link>, url: &str) -> usize {
+    if let Some(id) = links.iter().position(|l| l.url == url) {
+        id
+    } else {
+        links.push(Link {
+            text: url.to_string(),
+            url: url.to_string(),
+        });
+        links.len() - 1
+    }
+}
+
+fn linkify_line(line: &str, links: &mut Vec<Link>) -> Vec<Inline> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut i = 0usize;
+    while i < line.len() {
+        if let Some((end, url)) = bare_url_at(line, i) {
+            if !text.is_empty() {
+                out.push(Inline {
+                    text: std::mem::take(&mut text),
+                    style: Style::default(),
+                });
+            }
+            let id = link_id(links, &url);
+            out.push(Inline {
+                text: url,
+                style: Style {
+                    link: Some(id),
+                    ..Default::default()
+                },
+            });
+            i = end;
+        } else {
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            text.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !text.is_empty() {
+        out.push(Inline {
+            text,
+            style: Style::default(),
+        });
+    }
+    out
+}
+
+/// Parses Markdown. `base` resolves relative links.
+pub fn parse_markdown(src: &str, base: Option<&str>) -> Doc {
+    let mut doc = Doc::default();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if is_edit_link_line(trimmed) {
+            i += 1;
+            continue;
+        }
+        if let Some(fence) = fence_of(trimmed) {
+            i += 1;
+            let mut code = String::new();
+            while i < lines.len() {
+                let l = lines[i];
+                if l.trim_start().starts_with(fence) && l.trim().len() >= 3 {
+                    i += 1;
+                    break;
+                }
+                code.push_str(l);
+                code.push('\n');
+                i += 1;
+            }
+            doc.blocks
+                .push(Block::Code(code.trim_end_matches('\n').to_string()));
+            continue;
+        }
+        if let Some((level, rest)) = heading_of(trimmed) {
+            let text = rest.trim_end().trim_end_matches('#').trim_end();
+            let spans = parse_inline(text, base, &mut doc.links, &mut doc.media);
+            if level == 1 && doc.title.is_none() {
+                let t = spans
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                if !t.is_empty() {
+                    doc.title = Some(t);
+                }
+            }
+            doc.blocks.push(Block::Heading { level, spans });
+            i += 1;
+            continue;
+        }
+        if is_rule(trimmed) {
+            doc.blocks.push(Block::Rule);
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            let mut text = String::new();
+            while i < lines.len() && lines[i].trim_start().starts_with('>') {
+                let l = lines[i].trim_start();
+                let l = l.strip_prefix('>').unwrap_or(l);
+                let l = l.strip_prefix(' ').unwrap_or(l);
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(l.trim());
+                i += 1;
+            }
+            let spans = parse_inline(text.trim(), base, &mut doc.links, &mut doc.media);
+            doc.blocks.push(Block::Quote(spans));
+            continue;
+        }
+        if let Some((depth, marker, rest)) = list_of(line) {
+            let spans = parse_inline(rest.trim(), base, &mut doc.links, &mut doc.media);
+            doc.blocks.push(Block::ListItem {
+                marker,
+                depth,
+                spans,
+            });
+            i += 1;
+            continue;
+        }
+        let mut text = String::new();
+        while i < lines.len() {
+            let l = lines[i];
+            let t = l.trim();
+            if t.is_empty()
+                || fence_of(t).is_some()
+                || heading_of(t).is_some()
+                || is_rule(t)
+                || t.starts_with('>')
+                || list_of(l).is_some()
+            {
+                break;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(t);
+            i += 1;
+        }
+        if !text.is_empty() {
+            let spans = parse_inline(&text, base, &mut doc.links, &mut doc.media);
+            doc.blocks.push(Block::Paragraph(spans));
+        }
+    }
+    doc
+}
+
+fn fence_of(s: &str) -> Option<&'static str> {
+    if s.starts_with("```") {
+        Some("```")
+    } else if s.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+fn heading_of(s: &str) -> Option<(u8, &str)> {
+    let n = s.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&n) {
+        return None;
+    }
+    let rest = &s[n..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    Some((n as u8, rest.trim_start()))
+}
+
+fn is_rule(s: &str) -> bool {
+    let mut ch = None;
+    let mut count = 0usize;
+    for c in s.chars() {
+        if c == ' ' || c == '\t' {
+            continue;
+        }
+        if !matches!(c, '-' | '*' | '_') {
+            return false;
+        }
+        if let Some(prev) = ch {
+            if prev != c {
+                return false;
+            }
+        } else {
+            ch = Some(c);
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn list_of(line: &str) -> Option<(u8, String, &str)> {
+    let spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let depth = ((spaces / 2).min(6)) as u8;
+    let rest = &line[spaces..];
+    for mark in ["- ", "* ", "+ ", "• "] {
+        if let Some(after) = rest.strip_prefix(mark) {
+            return Some((depth, "•".to_string(), after));
+        }
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let after = &rest[digits..];
+        if let Some(after) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
+        {
+            return Some((depth, format!("{}.", &rest[..digits]), after));
+        }
+    }
+    None
+}
+
+fn parse_inline(
+    src: &str,
+    base: Option<&str>,
+    links: &mut Vec<Link>,
+    media: &mut Vec<Media>,
+) -> Vec<Inline> {
+    parse_styled(src, base, links, media, Style::default())
+}
+
+fn push_span(out: &mut Vec<Inline>, text: &str, style: &Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.style == *style
+    {
+        last.text.push_str(text);
+        return;
+    }
+    out.push(Inline {
+        text: text.to_string(),
+        style: style.clone(),
+    });
+}
+
+fn parse_styled(
+    src: &str,
+    base: Option<&str>,
+    links: &mut Vec<Link>,
+    media: &mut Vec<Media>,
+    base_style: Style,
+) -> Vec<Inline> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut text = String::new();
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        match ch {
+            '\\' => {
+                let next_i = i + ch.len_utf8();
+                if let Some(next) = src[next_i..].chars().next() {
+                    text.push(next);
+                    i = next_i + next.len_utf8();
+                } else {
+                    text.push('\\');
+                    i += 1;
+                }
+            }
+            '`' => {
+                let start = i + 1;
+                if let Some(rel) = src[start..].find('`') {
+                    let end = start + rel;
+                    push_span(&mut out, &text, &base_style);
+                    text.clear();
+                    let mut style = base_style.clone();
+                    style.code = true;
+                    push_span(&mut out, &src[start..end], &style);
+                    i = end + 1;
+                } else {
+                    text.push('`');
+                    i += 1;
+                }
+            }
+            '*' | '_' => {
+                let dbl = if ch == '*' { "**" } else { "__" };
+                let after = i + 1;
+                if src[after..].starts_with(&dbl[1..]) {
+                    let inner_start = i + 2;
+                    if let Some(rel) = src[inner_start..].find(dbl) {
+                        let inner_end = inner_start + rel;
+                        if inner_end > inner_start {
+                            push_span(&mut out, &text, &base_style);
+                            text.clear();
+                            let mut style = base_style.clone();
+                            style.bold = true;
+                            let inner = parse_styled(
+                                &src[inner_start..inner_end],
+                                base,
+                                links,
+                                media,
+                                style,
+                            );
+                            out.extend(inner);
+                            i = inner_end + 2;
+                            continue;
+                        }
+                    }
+                }
+                let single = ch.to_string();
+                if let Some(rel) = src[after..].find(&single) {
+                    let inner_end = after + rel;
+                    if inner_end > after {
+                        push_span(&mut out, &text, &base_style);
+                        text.clear();
+                        let mut style = base_style.clone();
+                        style.italic = true;
+                        let inner = parse_styled(&src[after..inner_end], base, links, media, style);
+                        out.extend(inner);
+                        i = inner_end + 1;
+                        continue;
+                    }
+                }
+                text.push(ch);
+                i += ch.len_utf8();
+            }
+            '!' if src[i + 1..].starts_with('[') => {
+                if let Some(end) = image_end(src, i) {
+                    let close = matching_bracket(src, i + 1).unwrap_or(i + 1);
+                    let label = clean_label(&src[i + 2..close]);
+                    let raw = link_url(&src[close + 2..end - 1]);
+                    let resolved = match base {
+                        Some(b) => resolve_url(b, &raw),
+                        None => {
+                            if raw.starts_with("http://") || raw.starts_with("https://") {
+                                Some(raw.clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let shown = if label.is_empty() {
+                        "[Image]".to_string()
+                    } else {
+                        format!("[Image: {label}]")
+                    };
+                    if let Some(url) = resolved {
+                        push_span(&mut out, &text, &base_style);
+                        text.clear();
+                        let id = media.len();
+                        media.push(Media {
+                            kind: MediaKind::Image,
+                            url,
+                            label,
+                        });
+                        let mut style = base_style.clone();
+                        style.media = Some(id);
+                        push_span(&mut out, &shown, &style);
+                    } else {
+                        text.push_str(&shown);
+                    }
+                    i = end;
+                } else {
+                    text.push('!');
+                    i += 1;
+                }
+            }
+            '[' => {
+                if let Some(close) = matching_bracket(src, i)
+                    && src.get(close + 1..close + 2) == Some("(")
+                    && let Some(end) = matching_paren(src, close + 1)
+                {
+                    let label = &src[i + 1..close];
+                    let raw = src[close + 2..end].trim();
+                    let url = link_url(raw);
+                    let label_text = clean_label(label);
+                    let citation = url.contains("#cite_note-")
+                        || url.contains("#cite_ref-")
+                        || url.starts_with("#cite_");
+                    let edit = url.contains("action=edit")
+                        && label_text.trim().eq_ignore_ascii_case("edit");
+                    let image = label.contains("![") || label.trim_start().starts_with('!');
+                    if citation || edit {
+                        i = end + 1;
+                        continue;
+                    }
+                    if let Some(video_url) = decode_video_ref(&url) {
+                        push_span(&mut out, &text, &base_style);
+                        text.clear();
+                        let label_text = label_text.trim().to_string();
+                        let shown =
+                            if label_text.is_empty() || label_text.eq_ignore_ascii_case("video") {
+                                "[Video]".to_string()
+                            } else {
+                                format!("[Video: {label_text}]")
+                            };
+                        let id = media.len();
+                        media.push(Media {
+                            kind: MediaKind::Video,
+                            url: video_url,
+                            label: label_text,
+                        });
+                        let mut style = base_style.clone();
+                        style.media = Some(id);
+                        push_span(&mut out, &shown, &style);
+                        i = end + 1;
+                        continue;
+                    }
+                    if image {
+                        push_span(&mut out, &text, &base_style);
+                        text.clear();
+                        let inner = parse_styled(label, base, links, media, base_style.clone());
+                        out.extend(inner);
+                        i = end + 1;
+                        continue;
+                    }
+                    let resolved = match base {
+                        Some(b) => resolve_url(b, &url),
+                        None => {
+                            if url.starts_with("http://") || url.starts_with("https://") {
+                                Some(url.clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(url) = resolved {
+                        push_span(&mut out, &text, &base_style);
+                        text.clear();
+                        let id = match links.iter().position(|l| l.url == url) {
+                            Some(id) => id,
+                            None => {
+                                links.push(Link {
+                                    text: label_text.trim().to_string(),
+                                    url,
+                                });
+                                links.len() - 1
+                            }
+                        };
+                        let mut style = base_style.clone();
+                        style.link = Some(id);
+                        push_span(&mut out, label_text.trim(), &style);
+                    } else {
+                        push_span(&mut out, &text, &base_style);
+                        text.clear();
+                        push_span(&mut out, label_text.trim(), &base_style);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+                text.push('[');
+                i += 1;
+            }
+            _ => {
+                if base_style.link.is_none()
+                    && (ch == 'h')
+                    && let Some((end, url)) = bare_url_at(src, i)
+                {
+                    push_span(&mut out, &text, &base_style);
+                    text.clear();
+                    let id = link_id(links, &url);
+                    let mut style = base_style.clone();
+                    style.link = Some(id);
+                    push_span(&mut out, &url, &style);
+                    i = end;
+                    continue;
+                }
+                text.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    push_span(&mut out, &text, &base_style);
+    out
+}
+
+fn is_edit_link_line(line: &str) -> bool {
+    let t = line.trim();
+    (t.starts_with("\\[[edit](") || t.starts_with("[edit](")) && t.contains("action=edit")
+}
+
+fn matching_bracket(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(open) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// End of an image `![alt](url)`, starting at `!`.
+fn image_end(s: &str, bang: usize) -> Option<usize> {
+    let open = bang + 1;
+    if s.as_bytes().get(open) != Some(&b'[') {
+        return None;
+    }
+    let close = matching_bracket(s, open)?;
+    if s.get(close + 1..close + 2) != Some("(") {
+        return None;
+    }
+    let end = matching_paren(s, close + 1)?;
+    Some(end + 1)
+}
+
+fn link_url(raw: &str) -> String {
+    let raw = raw.trim();
+    let url = if let Some(rest) = raw.strip_prefix('<') {
+        rest.split_once('>').map(|(u, _)| u).unwrap_or(rest)
+    } else {
+        raw.split_whitespace().next().unwrap_or("")
+    };
+    decode_basic(url.trim())
+}
+
+fn clean_label(label: &str) -> String {
+    let mut out = String::new();
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let out = decode_basic(&out);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_urls_become_links_in_plain_and_markdown_text() {
+        let plain = plain_doc("See https://example.com/a, then http://x.test/b.\nNext line");
+        let links: Vec<&str> = plain.links.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(links, ["https://example.com/a", "http://x.test/b"]);
+        assert!(matches!(&plain.blocks[0], Block::Spans(_)));
+        let md = parse_markdown("Visit https://example.com/wiki/Rust_(lang) now", None);
+        assert_eq!(md.links.len(), 1);
+        assert_eq!(md.links[0].url, "https://example.com/wiki/Rust_(lang)");
+    }
+
+    #[test]
+    fn parses_blocks_and_inline_styles() {
+        let src = "# Title\n\nHello **bold** and *soft* with `code` and [a link](https://x.test/a).\n\n- one\n- **two**\n\n> quoted text\n\n```\nlet x = 1;\n```\n\n---";
+        let doc = parse_markdown(src, Some("https://x.test/page"));
+        assert_eq!(doc.title.as_deref(), Some("Title"));
+        assert_eq!(doc.blocks.len(), 7);
+        assert!(matches!(&doc.blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(&doc.blocks[2], Block::ListItem { .. }));
+        assert!(matches!(&doc.blocks[4], Block::Quote(_)));
+        assert!(matches!(&doc.blocks[5], Block::Code(s) if s == "let x = 1;"));
+        assert!(matches!(&doc.blocks[6], Block::Rule));
+        assert_eq!(doc.links.len(), 1);
+        assert_eq!(doc.links[0].url, "https://x.test/a");
+        let para = match &doc.blocks[1] {
+            Block::Paragraph(s) => s,
+            _ => panic!("paragraph"),
+        };
+        assert!(para.iter().any(|s| s.text == "bold" && s.style.bold));
+        assert!(para.iter().any(|s| s.text == "soft" && s.style.italic));
+        assert!(para.iter().any(|s| s.text == "code" && s.style.code));
+        assert!(
+            para.iter()
+                .any(|s| s.text == "a link" && s.style.link == Some(0))
+        );
+    }
+
+    #[test]
+    fn links_with_parentheses_images_and_citations() {
+        let src = "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) and [x](https://x.test/a \"Title\") ![Logo](https://x.test/i.png) [[1]](#cite_note-1)\n\n\\[[edit](https://x.test/?action=edit&section=1 \"Edit\")]\\]";
+        let doc = parse_markdown(
+            src,
+            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+        );
+        assert_eq!(
+            doc.links[0].url,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(doc.links[1].url, "https://x.test/a");
+        assert_eq!(doc.links.len(), 2, "citations and edit links are skipped");
+        assert_eq!(doc.media.len(), 1);
+        assert_eq!(doc.media[0].kind, MediaKind::Image);
+        assert_eq!(doc.media[0].url, "https://x.test/i.png");
+        assert_eq!(doc.media[0].label, "Logo");
+        let para = match &doc.blocks[0] {
+            Block::Paragraph(s) => s,
+            _ => panic!("paragraph"),
+        };
+        let text: String = para.iter().map(|s| s.text.as_str()).collect();
+        assert!(text.contains("Rust"));
+        assert!(text.contains("[Image: Logo]"), "{text}");
+        assert!(!text.contains("edit"));
+    }
+
+    #[test]
+    fn videos_become_media_spans_with_their_title() {
+        let doc = parse_markdown(
+            "[Demo clip](gh0st-video:https://e.test/v.mp4) and [Video](gh0st-video:https://e.test/other.mp4)",
+            Some("https://e.test/"),
+        );
+        assert_eq!(doc.links.len(), 0);
+        assert_eq!(doc.media.len(), 2);
+        assert_eq!(doc.media[0].kind, MediaKind::Video);
+        assert_eq!(doc.media[0].url, "https://e.test/v.mp4");
+        let para = match &doc.blocks[0] {
+            Block::Paragraph(s) => s,
+            _ => panic!("paragraph"),
+        };
+        let text: String = para.iter().map(|s| s.text.as_str()).collect();
+        assert!(text.contains("[Video: Demo clip]"), "{text}");
+        assert!(text.contains("[Video]"), "{text}");
+        assert!(para.iter().any(|s| s.style.media == Some(0)));
+    }
+
+    #[test]
+    fn relative_links_resolve_and_unsafe_ones_stay_text() {
+        let doc = parse_markdown(
+            "[next](/next.html) and [bad](javascript:alert(1))",
+            Some("https://site.test/a/b"),
+        );
+        assert_eq!(doc.links[0].url, "https://site.test/next.html");
+        assert_eq!(doc.links.len(), 1);
+        let para = match &doc.blocks[0] {
+            Block::Paragraph(s) => s,
+            _ => panic!("paragraph"),
+        };
+        assert!(para.iter().any(|s| s.text.contains("bad")));
+    }
+}

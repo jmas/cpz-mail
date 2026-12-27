@@ -1,0 +1,39 @@
+{
+  "package_name": "cpz-mail",
+  "version": "0.1.0",
+  "app_name": "Mail",
+  "bin_name": "cpz-mail",
+  "description": "IMAP and SMTP mail for the CardputerZero",
+  "store": {
+    "summary": "Read and send mail over IMAP and SMTP on your CardputerZero.",
+    "description": "Mail reads and sends email over IMAP and SMTP with curl. It has presets for Gmail, iCloud, Outlook, Yahoo, Fastmail, GMX, Mail.ru, Ukr.net, Meta.ua and Zoho, and manual IMAP/SMTP servers.\n\nPasswords live in the desktop keyring, accounts on disk keep only server settings. Folders come from IMAP LIST. The message list pages through older mail a page at a time, and the reader lays the sender and date in the same scrolled document as the body. Text parts are preferred over HTML; HTML is rendered as clean text with links, lists, quotes and code. Bare http and https URLs in text become links. Select a link to copy it, or copy the whole message.\n\nAttachments list their name, type and size, open in the app for their type, save one with the file chooser or all into a chosen folder. Compose, Reply, Reply all and Forward have To, Cc, Bcc, Subject and a multi-line body editor, with file attachments and SMTP sending. Deleted and read messages update on the server.\n\nWith background checks on, Mail runs behind other apps, checks Inbox every five minutes and posts a new-mail notification with sender, subject and count. Known providers show app-password guidance when sign-in is refused; Outlook is marked as requiring OAuth2, which is not supported yet.",
+    "categories": [
+      "Radio & Comms"
+    ],
+    "screenshots": [
+      "store/inbox.png",
+      "store/message.png",
+      "store/compose.png",
+      "store/attachments.png",
+      "store/folders.png",
+      "store/providers.png"
+    ],
+    "icon": "icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/jmas/cpz-mail",
+    "author": {
+      "github": "jmas",
+      "display_name": "Olex Maslakov"
+    },
+    "share_code": "MAIL",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": true
+    }
+  }
+}

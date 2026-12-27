@@ -1,0 +1,32 @@
+[package]
+name = "cpz-mail"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+description = "Mail: an IMAP and SMTP mail client for the CardputerZero"
+publish = false
+
+[[bin]]
+name = "cpz-mail"
+path = "src/main.rs"
+
+[dependencies]
+gh0st-app = { git = "https://github.com/jmas/CardPuterZeroOS", branch = "cpz-mail" }
+gh0st-core = { git = "https://github.com/jmas/CardPuterZeroOS", branch = "cpz-mail" }
+gh0st-ui = { git = "https://github.com/jmas/CardPuterZeroOS", branch = "cpz-mail" }
+
+# Gh0st's own profile: small code, one unit, no symbols, for a 512 MB device.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+
+# The mockups double as fixtures: `cargo test` draws every scene under the
+# design lint.
+[[example]]
+name = "mockups"
+test = true
